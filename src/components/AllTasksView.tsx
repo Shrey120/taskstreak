@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react';
 import { useTasks } from '@/contexts/TaskContext';
-import { Task, DIFFICULTY_MULTIPLIERS, DAY_LABELS, DAYS_OF_WEEK } from '@/types/task';
+import { Task, DIFFICULTY_MULTIPLIERS, DAY_LABELS, DAYS_OF_WEEK, DOWNFALL_MISS_RUN } from '@/types/task';
 import { Button } from '@/components/ui/button';
 import { Trash2, Flame, TrendingUp, Zap, Award, Pencil, Clock, DollarSign, BarChart3, Calendar, CheckCircle2, ArrowUpDown, ArrowUp, ArrowDown, TrendingDown, AlertTriangle, Pause, Play } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -274,7 +274,10 @@ interface TaskDetailCardProps {
 }
 
 function TaskDetailCard({ task, onDelete, onEdit, onViewAnalytics, onPause, onOpen, getFrequencyLabel }: TaskDetailCardProps) {
-  const { taskPauses, resumeTask } = useTasks();
+  const { taskPauses, resumeTask, getMissStreak } = useTasks();
+  const missStreak = getMissStreak(task.id);
+  // Net level below zero = more downfalls than raises; pay sits under base.
+  const hasDropped = !task.isHourly && task.amount < task.baseAmount;
   const multiplier = DIFFICULTY_MULTIPLIERS[task.difficulty];
   const cycleLength = getStreakCycleLength(task);
   const hasCycle = Number.isFinite(cycleLength) && cycleLength > 0;
@@ -343,6 +346,12 @@ function TaskDetailCard({ task, onDelete, onEdit, onViewAnalytics, onPause, onOp
                 <span className="flex items-center gap-1 rounded-full gradient-primary px-1.5 py-px text-[10px] font-bold tabular-nums text-primary-foreground">
                   <Flame className="w-2.5 h-2.5" />
                   {task.currentStreak}
+                </span>
+              )}
+              {missStreak > 0 && (
+                <span className="flex items-center gap-1 rounded-full bg-destructive/15 px-1.5 py-px text-[10px] font-bold tabular-nums text-destructive">
+                  <TrendingDown className="w-2.5 h-2.5" />
+                  {missStreak}
                 </span>
               )}
             </div>
@@ -453,9 +462,10 @@ function TaskDetailCard({ task, onDelete, onEdit, onViewAnalytics, onPause, onOp
               </div>
               <div className="flex items-center justify-between">
                 <span className="text-xs text-muted-foreground">Current</span>
-                <span className={cn("text-sm font-bold", hasIncremented ? "text-accent" : "text-foreground")}>
+                <span className={cn("text-sm font-bold", hasIncremented ? "text-accent" : hasDropped ? "text-destructive" : "text-foreground")}>
                   ₹{task.amount}
                   {hasIncremented && <TrendingUp className="w-3 h-3 inline ml-1" />}
+                  {hasDropped && <TrendingDown className="w-3 h-3 inline ml-1" />}
                 </span>
               </div>
               <div className="flex items-center justify-between">
@@ -483,9 +493,13 @@ function TaskDetailCard({ task, onDelete, onEdit, onViewAnalytics, onPause, onOp
             <div className="text-xs text-success font-medium">
               {cycleLength}/{cycleLength} · raised
             </div>
-          ) : task.currentStreak > 0 && hasCycle && (
+          ) : task.currentStreak > 0 && hasCycle ? (
             <div className="text-xs text-muted-foreground">
               {task.currentStreak % cycleLength}/{cycleLength} to next
+            </div>
+          ) : missStreak > 0 && (
+            <div className="text-xs text-destructive">
+              {missStreak}/{DOWNFALL_MISS_RUN} to downfall
             </div>
           )}
         </div>

@@ -147,6 +147,7 @@ export type Database = {
           amount_earned: number
           completed_date: string
           created_at: string | null
+          downfall_applied: boolean
           device_id: string
           id: string
           penalty_amount: number | null
@@ -158,6 +159,7 @@ export type Database = {
           amount_earned: number
           completed_date: string
           created_at?: string | null
+          downfall_applied?: boolean
           device_id: string
           id?: string
           penalty_amount?: number | null
@@ -170,6 +172,7 @@ export type Database = {
           completed_date?: string
           penalty_amount?: number | null
           created_at?: string | null
+          downfall_applied?: boolean
           device_id?: string
           id?: string
           raise_granted?: boolean

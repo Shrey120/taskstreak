@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { Task } from '@/types/task';
+import { Task, DOWNFALL_MISS_RUN } from '@/types/task';
 import { TRAITS } from '@/lib/xpUtils';
 import { useTasks } from '@/contexts/TaskContext';
 import { Button } from '@/components/ui/button';
-import { Check, Flame, Clock, Undo2, X, SkipForward } from 'lucide-react';
+import { Check, Flame, Clock, Undo2, X, SkipForward, TrendingDown } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { MinutesInputDialog } from './MinutesInputDialog';
@@ -30,7 +30,7 @@ interface TaskCardProps {
  */
 export function TaskCard({ task, date, onComplete }: TaskCardProps) {
   const {
-    completeTask, cancelTask, undoSkip,
+    completeTask, cancelTask, undoSkip, getMissStreak,
     isTaskCompletedOnDate, isTaskSkippedOnDate,
     skipDay, undoSkipDay, isDayOff,
   } = useTasks();
@@ -42,6 +42,7 @@ export function TaskCard({ task, date, onComplete }: TaskCardProps) {
   const cycleLength = getStreakCycleLength(task);
   const hasCycle = Number.isFinite(cycleLength) && cycleLength > 0;
   const isOnStreak = task.currentStreak > 0 && (!hasCycle || task.currentStreak % cycleLength !== 0);
+  const missStreak = getMissStreak(task.id);
 
   // Single source of truth (periodUtils). This used to be a local
   // reimplementation that disagreed with both TimelineView's copy and the week
@@ -105,6 +106,15 @@ export function TaskCard({ task, date, onComplete }: TaskCardProps) {
               <span className="flex shrink-0 items-center gap-0.5 text-[11px] font-semibold text-primary">
                 <Flame className="h-3 w-3" />
                 {task.currentStreak}
+              </span>
+            )}
+            {!dayOff && missStreak > 0 && (
+              <span
+                className="flex shrink-0 items-center gap-0.5 text-[11px] font-semibold text-destructive"
+                title={`${missStreak}/${DOWNFALL_MISS_RUN} straight fails — at ${DOWNFALL_MISS_RUN} the pay drops`}
+              >
+                <TrendingDown className="h-3 w-3" />
+                {missStreak}
               </span>
             )}
           </div>

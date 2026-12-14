@@ -53,6 +53,11 @@ export interface TaskCompletion {
    * this was stored.
    */
   penaltyAmount?: number;
+  /**
+   * This failure closed a run of DOWNFALL_MISS_RUN straight misses and cut the
+   * task's pay (the mirror of `raiseGranted`). Undo only restores pay when true.
+   */
+  downfallApplied?: boolean;
 }
 
 /**
@@ -84,6 +89,13 @@ export const DIFFICULTY_MULTIPLIERS: Record<number, number> = {
   4: 3,
   5: 4,
 };
+
+/**
+ * Negative streak: this many straight fails on a recurring task trigger a
+ * "downfall" -- pay drops by the task's own multiplier and the XP mastery
+ * bonus is taken off instead of given. The run then wraps, like a 7-cycle.
+ */
+export const DOWNFALL_MISS_RUN = 5;
 
 export const DAYS_OF_WEEK: DayOfWeek[] = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 

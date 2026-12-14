@@ -259,6 +259,13 @@ export function CodexView() {
           <Block title="Cycle length">
             One cycle is <B>7 completions</B> for every recurring task. A cycle close triggers the money raise and the XP mastery bonus, then the counter wraps to 0. One-time dated tasks have no cycle.
           </Block>
+          <Block title="Downfall (negative streak)">
+            <B>5 fails in a row</B> on a recurring task is a downfall — the mirror of a cycle close. Pay
+            drops by the task's own multiplier (₹0.50/min for hourly tasks), going below base if needed,
+            and the mastery bonus is taken off XP instead of given. Skips, days off and pauses don't
+            break the run; any completion does. The counter then wraps to 0. Undoing the fifth fail
+            gives the pay back.
+          </Block>
           <Block title="Fixed schedules (weekly / every N weeks / monthly)">
             The streak counts consecutive due occurrences. Missing a due day resets it to 0.
           </Block>

@@ -274,3 +274,58 @@ export function computeCurrentStreak(
   if (!Number.isFinite(cycleLength) || cycleLength <= 0) return runLength;
   return runLength % cycleLength;
 }
+
+/**
+ * Negative streak: how many fails in a row the task has, counting back from
+ * `anchorDateStr` (inclusive). The mirror of computeCurrentStreak.
+ *
+ *   - a recorded fail (earnedAmount 0) adds one to the run
+ *   - a recorded success ends it
+ *   - skipped days, days off and paused days are neutral
+ *   - a due day with nothing recorded ends it for fixed schedules (the run
+ *     must be "straight"); for at-least-N quota tasks every open day is
+ *     "due", so unmarked days there are neutral and only fails/successes count
+ *   - days on or after `todayStr` that aren't marked yet don't end it
+ *
+ * Returns the RAW run length; callers wrap it at DOWNFALL_MISS_RUN.
+ * One-off dated tasks have no run.
+ */
+export function computeMissStreak(
+  task: Task,
+  completions: { date: string; earnedAmount: number }[],
+  anchorDateStr: string,
+  todayStr: string,
+  excludedDates?: Set<string> | Iterable<string>,
+  pauseRanges: PauseRange[] = [],
+): number {
+  if (!Number.isFinite(getStreakCycleLength(task))) return 0;
+
+  const excluded: Set<string> = excludedDates instanceof Set
+    ? excludedDates
+    : new Set(excludedDates || []);
+  const outcome = new Map<string, boolean>(); // date -> succeeded?
+  for (const c of completions) outcome.set(c.date, c.earnedAmount > 0);
+  const isQuota =
+    task.frequencyType === 'at-least-weekly' || task.frequencyType === 'at-least-monthly';
+
+  let run = 0;
+  const cursor = new Date(anchorDateStr + 'T12:00:00');
+  for (let i = 0; i < 400; i++) {
+    const key = format(cursor, 'yyyy-MM-dd');
+    if (key < task.startDate) break;
+    if (outcome.has(key)) {
+      if (outcome.get(key)) break; // success ends the run
+      run++;
+    } else if (
+      !isQuota &&
+      key < todayStr &&
+      !excluded.has(key) &&
+      !isPausedOn(pauseRanges, key) &&
+      isTaskDueOnDateGeneric(task, cursor)
+    ) {
+      break; // an unmarked past due day: the misses weren't straight
+    }
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return run;
+}

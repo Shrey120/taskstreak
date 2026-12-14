@@ -1,9 +1,9 @@
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
-import { Task, TaskCompletion, Subtask, DIFFICULTY_MULTIPLIERS } from '@/types/task';
+import { Task, TaskCompletion, Subtask, DIFFICULTY_MULTIPLIERS, DOWNFALL_MISS_RUN } from '@/types/task';
 import { supabase } from '@/integrations/supabase/client';
 import { format } from 'date-fns';
 import { useAuth } from './AuthContext';
-import { getStreakCycleLength, computeCurrentStreak, computeAtLeastRawStreak } from '@/lib/streakUtils';
+import { getStreakCycleLength, computeCurrentStreak, computeAtLeastRawStreak, computeMissStreak } from '@/lib/streakUtils';
 import { periodUnitFor, successesInPeriod } from '@/lib/periodUtils';
 import { isTaskDueOn, isPausedOn, pausedDatesIn, normalizeFrequency, PauseRange, getAtLeastConfig, OPEN_END, pausesForTask } from '@/lib/schedule';
 import {
@@ -38,7 +38,7 @@ function normalizeTraits(...sources: unknown[]): TraitId[] {
   return ['discipline'];
 }
 
-export type XpReason = 'completion' | 'streak_bonus' | 'mastery_bonus' | 'failure_penalty' | 'penalty_reversal';
+export type XpReason = 'completion' | 'streak_bonus' | 'mastery_bonus' | 'failure_penalty' | 'downfall' | 'penalty_reversal';
 
 export interface XpEvent {
   id: string;
@@ -87,6 +87,8 @@ interface TaskContextType {
   skipDay: (taskId: string, date: Date) => void;
   undoSkipDay: (taskId: string, date: Date) => void;
   isDayOff: (taskId: string, date: Date) => boolean;
+  /** Straight fails so far toward the next downfall (0..DOWNFALL_MISS_RUN-1). */
+  getMissStreak: (taskId: string) => number;
   deleteTask: (taskId: string) => Promise<void>;
   getTasksForDate: (date: Date) => Task[];
   getAllTasksForDate: (date: Date) => Task[];
@@ -164,9 +166,12 @@ async function fetchPauseRanges(deviceId: string): Promise<{ vacations: PauseRan
  * Pay after granting (+1) or taking back (-1) one cycle raise. Fixed pay is
  * rebuilt from the base amount rather than multiplied/divided in place, so it
  * can never drift away from base x multiplier^raises.
+ *
+ * A downfall is the same step downward, so `streaksCompleted` is the NET
+ * level (raises minus downfalls) and can go negative: -1 = base / multiplier.
  */
 function raiseStep(task: Task, delta: 1 | -1) {
-  const streaksCompleted = Math.max(0, task.streaksCompleted + delta);
+  const streaksCompleted = task.streaksCompleted + delta;
   if (task.isHourly) {
     return {
       amount: task.amount,
@@ -457,6 +462,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
               earnedAmount: Number(c.amount_earned),
               wasStreakBonus: c.streak_bonus || false,
               raiseGranted: c.raise_granted || false,
+              downfallApplied: (c as any).downfall_applied || false,
               penaltyAmount: c.penalty_amount === null || c.penalty_amount === undefined
                 ? undefined
                 : Number(c.penalty_amount),
@@ -583,7 +589,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     const outstanding = new Map<TraitId, number>();
     for (const e of xpEvents) {
       if (e.taskId !== taskId || e.date !== dateStr) continue;
-      if (e.reason !== 'failure_penalty' && e.reason !== 'penalty_reversal') continue;
+      if (e.reason !== 'failure_penalty' && e.reason !== 'downfall' && e.reason !== 'penalty_reversal') continue;
       outstanding.set(e.trait, (outstanding.get(e.trait) ?? 0) + e.amount);
     }
     for (const [trait, net] of outstanding) {
@@ -753,6 +759,46 @@ export function TaskProvider({ children }: { children: ReactNode }) {
       };
       setTasks((prev) => [...prev, newTask]);
     }
+  };
+
+  // ---------- Negative streaks (downfall) ----------
+  /** Straight misses ending at `dateStr`, from the given history. */
+  const missRunAt = (task: Task, dateStr: string, completions: { date: string; earnedAmount: number }[]) =>
+    computeMissStreak(
+      task,
+      completions,
+      dateStr,
+      format(new Date(), 'yyyy-MM-dd'),
+      excludedDatesFor(task, completions),
+      pausesFor(task.id),
+    );
+
+  /** Does the fail on `dateStr` close a run of DOWNFALL_MISS_RUN straight misses? */
+  const closesDownfall = (task: Task, dateStr: string, completionsWithFail: { date: string; earnedAmount: number }[]) => {
+    const run = missRunAt(task, dateStr, completionsWithFail);
+    return run > 0 && run % DOWNFALL_MISS_RUN === 0;
+  };
+
+  /** The mirror of the mastery bonus: take baseXp x (multiplier - 1) off each trait. */
+  const applyDownfallXp = (task: Task, dateStr: string) => {
+    const baseXp = baseXpForEffort(task.effortWeight);
+    const xpMult = DIFFICULTY_MULTIPLIERS[task.difficulty] || 1;
+    const loss = Math.round(baseXp * (xpMult - 1));
+    if (loss <= 0) return;
+    for (const tr of task.traits) applyXp(tr, task.id, dateStr, -loss, 'downfall');
+  };
+
+  const payColumns = (p: ReturnType<typeof raiseStep>) => ({
+    amount: p.amount,
+    per_minute_rate: p.perMinuteRate,
+    streaks_completed: p.streaksCompleted,
+  });
+
+  /** Straight fails so far toward the next downfall, as of today. */
+  const getMissStreak = (taskId: string) => {
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return 0;
+    return missRunAt(task, format(new Date(), 'yyyy-MM-dd'), task.completions) % DOWNFALL_MISS_RUN;
   };
 
   const completeTask = async (taskId: string, date: Date, minutesWorked?: number) => {
@@ -1039,6 +1085,15 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     // Skipping always breaks the streak
     const shouldResetStreak = task.currentStreak !== 0;
 
+    // Negative streak: does this fail close a run of straight misses? The fail
+    // itself is charged at today's pay; the cut applies from the next day on,
+    // just as a raise does on day 7.
+    const downfall = closesDownfall(task, dateStr, [
+      ...task.completions,
+      { date: dateStr, earnedAmount: 0, wasStreakBonus: false },
+    ]);
+    const after = downfall ? raiseStep(task, -1) : null;
+
     // Optimistic UI update first
     setWallet(newWalletBalance);
     setTasks((prev) =>
@@ -1046,10 +1101,11 @@ export function TaskProvider({ children }: { children: ReactNode }) {
         if (t.id !== taskId) return t;
         return {
           ...t,
+          ...(after ?? {}),
           currentStreak: shouldResetStreak ? 0 : t.currentStreak,
           completions: [
             ...t.completions,
-            { date: dateStr, earnedAmount: 0, wasStreakBonus: false, penaltyAmount },
+            { date: dateStr, earnedAmount: 0, wasStreakBonus: false, penaltyAmount, downfallApplied: downfall },
           ],
         };
       })
@@ -1064,13 +1120,17 @@ export function TaskProvider({ children }: { children: ReactNode }) {
         amount_earned: 0,
         streak_bonus: false,
         penalty_amount: penaltyAmount,
+        downfall_applied: downfall,
       }),
       supabase.from('wallets').update({
         balance: newWalletBalance,
         updated_at: new Date().toISOString(),
       }).eq('device_id', deviceId),
-      ...(shouldResetStreak
-        ? [supabase.from('tasks').update({ current_streak: 0 }).eq('id', taskId)]
+      ...(shouldResetStreak || after
+        ? [supabase.from('tasks').update({
+            ...(shouldResetStreak ? { current_streak: 0 } : {}),
+            ...(after ? payColumns(after) : {}),
+          }).eq('id', taskId)]
         : []),
     ]).catch((err) => console.error('Error syncing task cancel:', err));
 
@@ -1078,6 +1138,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     const baseXp = baseXpForEffort(task.effortWeight);
     const penalty = Math.round(baseXp * 0.6);
     for (const tr of task.traits) applyXp(tr, taskId, dateStr, -penalty, 'failure_penalty');
+    if (downfall) applyDownfallXp(task, dateStr);
   };
 
 
@@ -1117,6 +1178,9 @@ export function TaskProvider({ children }: { children: ReactNode }) {
       pausesFor(task.id),
     );
 
+    // Hand back the pay a downfall took, if this fail triggered one.
+    const restored = skippedCompletion.downfallApplied ? raiseStep(task, 1) : null;
+
     // Optimistic UI update
     setWallet(newWalletBalance);
     setTasks((prev) =>
@@ -1124,6 +1188,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
         if (t.id !== taskId) return t;
         return {
           ...t,
+          ...(restored ?? {}),
           currentStreak: restoredStreak,
           completions: completionsWithoutSkip,
         };
@@ -1144,6 +1209,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
       }).eq('device_id', deviceId),
       supabase.from('tasks').update({
         current_streak: restoredStreak,
+        ...(restored ? payColumns(restored) : {}),
       }).eq('id', taskId),
     ]).catch((err) => console.error('Error undoing skip:', err));
 
@@ -1186,7 +1252,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     } else {
       newBaseAmount = updates.baseAmount ?? task.baseAmount;
       const multiplier = DIFFICULTY_MULTIPLIERS[newDifficulty];
-      newAmount = task.streaksCompleted > 0
+      newAmount = task.streaksCompleted !== 0
         ? newBaseAmount * Math.pow(multiplier, task.streaksCompleted)
         : newBaseAmount;
       newPerMinuteRate = 0;
@@ -1464,6 +1530,11 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     ).length;
     const alreadyHasCompletion = parentTask.completions.some((c) => c.date === dateStr);
     const triggerFailure = missedCountAfter === total && !alreadyHasCompletion;
+    const downfall = triggerFailure && closesDownfall(parentTask, dateStr, [
+      ...parentTask.completions,
+      { date: dateStr, earnedAmount: 0, wasStreakBonus: false },
+    ]);
+    const after = downfall ? raiseStep(parentTask, -1) : null;
 
     setWallet(newWallet);
     if (triggerFailure) {
@@ -1472,10 +1543,11 @@ export function TaskProvider({ children }: { children: ReactNode }) {
           t.id === parentTask.id
             ? {
                 ...t,
+                ...(after ?? {}),
                 currentStreak: 0,
                 completions: [
                   ...t.completions,
-                  { date: dateStr, earnedAmount: 0, wasStreakBonus: false },
+                  { date: dateStr, earnedAmount: 0, wasStreakBonus: false, downfallApplied: downfall },
                 ],
               }
             : t
@@ -1498,8 +1570,12 @@ export function TaskProvider({ children }: { children: ReactNode }) {
           completed_date: dateStr,
           amount_earned: 0,
           streak_bonus: false,
+          downfall_applied: downfall,
         }),
-        supabase.from('tasks').update({ current_streak: 0 }).eq('id', parentTask.id),
+        supabase.from('tasks').update({
+          current_streak: 0,
+          ...(after ? payColumns(after) : {}),
+        }).eq('id', parentTask.id),
       );
     }
     Promise.all(jobs).catch((err) => console.error('markSubtaskMissed sync:', err));
@@ -1508,6 +1584,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
       const baseXp = baseXpForEffort(parentTask.effortWeight);
       const penalty = Math.round(baseXp * 0.6);
       for (const tr of parentTask.traits) applyXp(tr, parentTask.id, dateStr, -penalty, 'failure_penalty');
+      if (downfall) applyDownfallXp(parentTask, dateStr);
     }
   };
 
@@ -1542,6 +1619,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
     // If undoing the last-missed that had triggered a full failure,
     // remove that zero-earning completion + recompute streak.
     let removedFailureCompletion = false;
+    let restoredPay: ReturnType<typeof raiseStep> | null = null;
     if (wasAllMissed) {
       const failure = parentTask.completions.find((c) => c.date === dateStr && c.earnedAmount === 0);
       if (failure) {
@@ -1558,10 +1636,12 @@ export function TaskProvider({ children }: { children: ReactNode }) {
           excludedDatesFor(parentTask, remaining),
           pausesFor(parentTask.id),
         );
+        restoredPay = failure.downfallApplied ? raiseStep(parentTask, 1) : null;
+        const pay = restoredPay;
         setTasks((prev) =>
           prev.map((t) =>
             t.id === parentTask.id
-              ? { ...t, completions: remaining, currentStreak: restoredStreak }
+              ? { ...t, ...(pay ?? {}), completions: remaining, currentStreak: restoredStreak }
               : t
           )
         );
@@ -1582,6 +1662,9 @@ export function TaskProvider({ children }: { children: ReactNode }) {
           .eq('completed_date', dateStr)
           .eq('amount_earned', 0),
       );
+      if (restoredPay) {
+        jobs.push(supabase.from('tasks').update(payColumns(restoredPay)).eq('id', parentTask.id));
+      }
     }
     Promise.all(jobs).catch((err) => console.error('undoMissSubtask sync:', err));
 
@@ -1759,6 +1842,7 @@ export function TaskProvider({ children }: { children: ReactNode }) {
         skipDay,
         undoSkipDay,
         isDayOff,
+        getMissStreak,
       }}
     >
       {children}
